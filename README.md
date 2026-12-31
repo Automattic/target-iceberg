@@ -33,6 +33,35 @@ target-iceberg --help
 tap-smoke-test | target-iceberg --config /path/to/target-iceberg-config.json
 ```
 
+## Overwrite streams
+
+A stream listed in `overwrite_data_for_streams` replaces the contents of its table on every run.
+
+- **Memory.** Each batch is appended to an Arrow IPC file in a temporary directory under `TMPDIR`, so memory holds one batch and not the stream. The directory needs room for about the Arrow size of the stream. If `TMPDIR` is set and cannot be used, the run fails; it does not fall back to another directory.
+- **Publication.** At the end of the stream the staged batches are written as data files and committed in one Iceberg transaction. Readers see the previous contents until that commit, and a run that fails before it leaves the table unchanged.
+- **Concurrent changes.** The transaction is opened when the stream's schema arrives. A commit that another writer makes to the table after that, a change of its schema, or the creation of a table that did not exist, fails the overwrite.
+- **Schema changes between runs.** A schema that differs from the table's is changed in the same commit as the rows. A column whose type or nullability differs is dropped and added again, and changed and new columns are placed after the unchanged ones.
+- **Schema changes within a run.** A tap that sends a different schema or different key properties for the stream fails the run.
+- **Deduplication.** A stream that is also in `deduplicate_data_for_streams` is still held in memory as a whole, because its rows are compared with each other.
+- **Empty streams.** A stream that sends no records fails and leaves the table unchanged, unless it is in `allow_empty_for_streams`.
+
+### Hive catalogs and schema changes
+
+The Hive Metastore compares the old and the new column list position by position and rejects a change whose types at a position are incompatible (`hive.metastore.disallow.incompatible.col.type.changes`, `true` by default). On such a metastore:
+
+| Schema change | Result |
+|---|---|
+| Column added at the end | committed |
+| Last column removed | committed |
+| Column removed before another of a different type | rejected |
+| Column type changed | rejected |
+
+A rejected change fails the run with an `InvalidOperationException` from the metastore and leaves the table unchanged. To load the new schema, either set the metastore option to `false`, or drop the table, after which the next run creates it with the new schema.
+
+### Orphan-file clean-up
+
+The data files of an overwrite are not referred to by any snapshot between their writing and the commit. The target commits within 45 minutes of writing the first of them, or not at all (`OVERWRITE_COMMIT_DEADLINE_SECONDS` in `target_iceberg/sinks.py`). This assumes that orphan-file clean-up of the table keeps unreferenced files for an hour or longer.
+
 ## Developer Resources
 
 Follow these instructions to contribute to this project.

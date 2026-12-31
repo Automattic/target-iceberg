@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
+import os
 import re
+import tempfile
+import time
+from collections.abc import Iterator
 from datetime import datetime
 from functools import cached_property
+from pathlib import Path
 
 import pyarrow as pa
 from pyiceberg.catalog import load_catalog
+from pyiceberg.expressions import AlwaysTrue
+from pyiceberg.io import load_file_io
+from pyiceberg.io.pyarrow import (_check_pyarrow_schema_compatible, _dataframe_to_data_files,
+                                  _pyarrow_to_schema_without_ids)
+from pyiceberg.table import CreateTableTransaction, Transaction
+from pyiceberg.table.update import AssertCurrentSchemaId
 from singer_sdk.helpers._flattening import flatten_record, flatten_schema
 from singer_sdk.sinks import BatchSink
 from singer_sdk.exceptions import ConfigValidationError
@@ -18,6 +29,11 @@ from target_iceberg.utils import (create_pyarrow_table, flatten_schema_to_pyarro
 SYNCED_COLUMN_NAME = "synced_ms"
 # Automatically add _ suffix to columns which can break scala code generated definitions
 AUTOMATIC_COLUMN_RENAMES = {"public", "org", "private", "default", "schema", "uuid"}
+# Orphan-file clean-up of an Iceberg table deletes data files that no snapshot refers to once they are older than
+# its retention. The data files of an overwrite are in that state from their writing until the commit. This
+# target assumes a deployment whose retention is an hour or longer, and commits within 45 minutes of writing the
+# first file or not at all. A deployment with a shorter retention has to lower this.
+OVERWRITE_COMMIT_DEADLINE_SECONDS = 45 * 60
 
 class IcebergSink(BatchSink):
     def __init__(self, target, schema, stream_name, key_properties) -> None:
@@ -33,11 +49,23 @@ class IcebergSink(BatchSink):
             self.start_time = datetime.utcnow()
 
             self.validate_config()
+            # Only an overwrite that deduplicates holds its rows here: see stage_overwrite_batch.
             self.data_buffer = self.pyarrow_schema.empty_table()
+            self.staging_directory: tempfile.TemporaryDirectory | None = None
+            self.staging_writer: pa.RecordBatchStreamWriter | None = None
+            self.staged_rows = 0
         except Exception as e:
             # add explicit logging, as for some reason meltano doesn't show the message in logs.
             self.logger.error(e)
             raise e
+
+    def setup(self) -> None:
+        """Called by the SDK when the sink is created, before the first record of the stream."""
+        super().setup()
+        if self.overwrite_data:
+            # Opened here, not with the first batch: a commit that another writer makes while records are
+            # still collected in memory has to fail this overwrite as well.
+            self.overwrite_transaction
 
     def validate_config(self) -> None:
         # Check column renames
@@ -148,16 +176,145 @@ class IcebergSink(BatchSink):
         if not self.catalog.table_exists(self.table_name):
             self.logger.info(f'Table {self.table_name} does not exist, so creating it')
             return self.catalog.create_table(self.table_name, schema=self.pyarrow_schema)
-        else:
-            existing_table =  self.catalog.load_table(self.table_name)
-            existing_schema = existing_table.schema().as_arrow()
-            if self.overwrite_data and not schemas_match(existing_schema, self.pyarrow_schema):
-                self.logger.warning(
-                    f"Schema mismatch detected and overwrite enabled. Dropping and recreating table {self.table_name}")
-                self.catalog.drop_table(self.table_name)
-                return self.catalog.create_table(self.table_name, schema=self.pyarrow_schema)
-            else:
-                return existing_table
+        return self.catalog.load_table(self.table_name)
+
+    @cached_property
+    def overwrite_transaction(self) -> Transaction:
+        """The transaction an overwrite stream is committed in. It is opened when the sink is created, which
+        is when the schema of the stream arrives, and committed by clean_up.
+
+        It keeps the state the table had when it was opened. A commit made to the table while the stream ran,
+        by another run or by a compaction, therefore fails this one instead of being overwritten by it, and
+        a table that another run created meanwhile fails the creation here.
+
+        A table whose schema differs from the stream's gets the new schema in the same transaction, so its
+        schema and its rows change together, or not at all.
+        """
+        if not self.catalog.table_exists(self.table_name):
+            self.logger.info(f'Table {self.table_name} does not exist, it is created at the end of the stream')
+            return self.catalog.create_table_transaction(self.table_name, schema=self.pyarrow_schema)
+        transaction = self.catalog.load_table(self.table_name).transaction()
+        # A change of the schema alone does not move the snapshot, so it would not fail the commit. The data
+        # files are written for the schema seen here: a column dropped and added again meanwhile has another id.
+        transaction._stage((), (AssertCurrentSchemaId(current_schema_id=transaction.table_metadata.current_schema_id),))
+        existing_schema = transaction.table_metadata.schema().as_arrow()
+        if not schemas_match(existing_schema, self.pyarrow_schema):
+            self.logger.warning(f"Schema mismatch detected and overwrite enabled. "
+                                f"Table {self.table_name} gets the new schema at the end of the stream")
+            self.replace_schema(transaction, existing_schema)
+        return transaction
+
+    def replace_schema(self, transaction: Transaction, existing_schema: pa.Schema) -> None:
+        """Stage the change of the table schema to the stream's schema.
+
+        A column whose type or nullability differs is dropped and added again, not altered: Iceberg allows
+        few type changes, and none of the existing rows survive the overwrite.
+        """
+        unchanged = {field.name for field in existing_schema
+                     if field.name in self.pyarrow_schema.names
+                     and schemas_match(pa.schema([field]), pa.schema([self.pyarrow_schema.field(field.name)]))}
+        with transaction.update_schema(allow_incompatible_changes=True) as update:
+            for name in existing_schema.names:
+                if name not in unchanged:
+                    update.delete_column(name)
+            for field in _pyarrow_to_schema_without_ids(self.pyarrow_schema).fields:
+                if field.name not in unchanged:
+                    update.add_column(field.name, field.field_type, required=field.required)
+
+    @cached_property
+    def overwrite_io(self):
+        return load_file_io(self.catalog.properties, self.overwrite_transaction.table_metadata.location)
+
+    def stage_overwrite_batch(self, data: pa.Table) -> None:
+        """Keep a batch of an overwrite stream until clean_up writes it to the table.
+
+        The batch goes to a local Arrow file, so that memory holds one batch and not the stream. Nothing is
+        written to the table before the end of the stream: files written there earlier would be unreferenced
+        for as long as the extraction runs, and orphan-file clean-up of the table deletes such files.
+        """
+        table_metadata = self.overwrite_transaction.table_metadata
+        _check_pyarrow_schema_compatible(
+            table_metadata.schema(), provided_schema=data.schema, format_version=table_metadata.format_version)
+        self.staged_rows += len(data)
+        if self.deduplicate_data:
+            # Deduplication compares all rows of the stream, so they are held in memory until the end
+            self.data_buffer = pa.concat_tables([self.data_buffer, data])
+            return
+        if self.staging_writer is None:
+            # The directory is passed, not left to tempfile: tempfile goes on to other directories, /tmp among
+            # them, when the one in TMPDIR cannot be used. A directory that was configured has to be the one used.
+            self.staging_directory = tempfile.TemporaryDirectory(prefix="target-iceberg-", dir=os.environ.get("TMPDIR"))
+            self.staging_writer = pa.ipc.new_stream(str(Path(self.staging_directory.name) / "batches.arrow"), data.schema)
+        self.staging_writer.write_table(data)
+
+    def staged_batches(self) -> Iterator[pa.Table]:
+        """The staged rows, one batch in memory at a time."""
+        if self.deduplicate_data:
+            self.logger.info(f'Deduplicating data')
+            yield deduplicate_table(self.data_buffer)
+        elif self.staging_writer is not None:
+            staging_writer, self.staging_writer = self.staging_writer, None
+            staging_writer.close()
+            # Opened as a plain file: given a path, pyarrow maps the file into memory, and the mapped pages
+            # count as memory of the process, which then grows with the stream again.
+            with pa.OSFile(str(Path(self.staging_directory.name) / "batches.arrow")) as staged_file, \
+                    pa.ipc.open_stream(staged_file) as reader:
+                for batch in reader:
+                    yield pa.Table.from_batches([batch])
+
+    def discard_staged_batches(self) -> None:
+        """Remove the local file of staged batches, when the overwrite is committed or has failed."""
+        # The directory is removed also when the writer cannot be closed, as on a full disk.
+        try:
+            if self.staging_writer is not None:
+                staging_writer, self.staging_writer = self.staging_writer, None
+                staging_writer.close()
+        finally:
+            if self.staging_directory is not None:
+                staging_directory, self.staging_directory = self.staging_directory, None
+                staging_directory.cleanup()
+
+    def check_overwrite_deadline(self, deadline: float) -> None:
+        if time.monotonic() > deadline:
+            raise RuntimeError(
+                f"The data files for {self.table_name} were not committed within "
+                f"{OVERWRITE_COMMIT_DEADLINE_SECONDS} s of the start of their writing, the time in which they "
+                f"are taken to be safe from orphan-file clean-up of the table. The table is unchanged.")
+
+    def commit_overwrite(self) -> None:
+        """Write the staged rows as data files of the table and replace its contents with them in one commit."""
+        transaction = self.overwrite_transaction
+        deadline = time.monotonic() + OVERWRITE_COMMIT_DEADLINE_SECONDS
+        data_files = []
+        for batch in self.staged_batches():
+            # Checked for every batch, so that a write that cannot finish in time stops when that is known.
+            self.check_overwrite_deadline(deadline)
+            if len(batch) == 0:
+                continue
+            data_files.extend(_dataframe_to_data_files(
+                table_metadata=transaction.table_metadata, df=batch, io=self.overwrite_io))
+            self.check_overwrite_deadline(deadline)
+
+        # The end of a staged file that was cut off between two batches reads as the end of the stream.
+        written_rows = sum(data_file.record_count for data_file in data_files)
+        if not self.deduplicate_data and written_rows != self.staged_rows:
+            raise RuntimeError(f"Expected {self.staged_rows} rows for {self.table_name}, but wrote {written_rows}. "
+                               f"The table is unchanged.")
+        missing_files = [data_file.file_path for data_file in data_files
+                         if not self.overwrite_io.new_input(data_file.file_path).exists()]
+        if missing_files:
+            raise RuntimeError(f"Data files written for {self.table_name} were deleted before they were "
+                               f"committed: {missing_files}. The table is unchanged.")
+        self.check_overwrite_deadline(deadline)
+
+        if not isinstance(transaction, CreateTableTransaction):
+            transaction.delete(AlwaysTrue())
+        if data_files:
+            with transaction.update_snapshot().fast_append() as append_files:
+                for data_file in data_files:
+                    append_files.append_data_file(data_file)
+        self.check_overwrite_deadline(deadline)
+        transaction.commit_transaction()
 
     @cached_property
     def max_size(self) -> int:
@@ -217,8 +374,7 @@ class IcebergSink(BatchSink):
         new_data = create_pyarrow_table(context.get("records", []), self.pyarrow_schema)
         self.logger.info(f"Pyarrow table size: {new_data.nbytes} | ({len(new_data)} rows)")
         if self.overwrite_data:
-            # If data is to be overwritten, we buffer it all in memory and write at the end
-            self.data_buffer = pa.concat_tables([self.data_buffer, new_data])
+            self.stage_overwrite_batch(new_data)
         else:
             if self.upsert_data:
                 # Only use deduplicate_table if not using primary key-based deduplication
@@ -237,15 +393,14 @@ class IcebergSink(BatchSink):
     def clean_up(self) -> None:
         """Perform any clean up actions required at end of a stream."""
         if self.overwrite_data:
-            # Checked before the first access to self.table, which can drop and recreate the table.
-            if len(self.data_buffer) == 0 and not self.allow_empty:
-                raise ValueError(
-                    f"Stream {self.stream_name} sent no records, so overwriting would empty "
-                    f"table {self.table_name}. The table is unchanged. If this stream can be "
-                    f"empty at the source, add it to allow_empty_for_streams.")
-            if self.deduplicate_data:
-                self.logger.info(f'Deduplicating data')
-                self.data_buffer = deduplicate_table(self.data_buffer)
-            self.logger.info(f'Overwriting data in the table {self.table_name}')
-            self.table.overwrite(self.data_buffer)
+            try:
+                if self.staged_rows == 0 and not self.allow_empty:
+                    raise ValueError(
+                        f"Stream {self.stream_name} sent no records, so overwriting would empty "
+                        f"table {self.table_name}. The table is unchanged. If this stream can be "
+                        f"empty at the source, add it to allow_empty_for_streams.")
+                self.logger.info(f'Overwriting data in the table {self.table_name}')
+                self.commit_overwrite()
+            finally:
+                self.discard_staged_batches()
         super().clean_up()

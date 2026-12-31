@@ -129,6 +129,34 @@ class TargetIceberg(Target):
         self.logger.info("Initialized target with config: %s", self.config)
 
 
+    def get_sink(self, stream_name, *, record=None, schema=None, key_properties=None):
+        """Fail when a stream that is overwritten changes its schema or key properties during a run.
+
+        The SDK starts a new sink for the new schema and keeps the first one, and at the end of the input it
+        commits the two one after the other. The table would end up with the rows of the second sink only, or,
+        when the first has no rows, be emptied or fail on the empty-stream check before the second commits.
+        """
+        existing_sink = super().get_sink(stream_name) if self.sink_exists(stream_name) else None
+        sink = super().get_sink(stream_name, record=record, schema=schema, key_properties=key_properties)
+        if existing_sink is not None and sink is not existing_sink and existing_sink.overwrite_data:
+            raise RuntimeError(
+                f"Stream {stream_name} changed its schema or key properties during the run. A stream in "
+                f"overwrite_data_for_streams has to keep one schema for the whole run. "
+                f"Table {existing_sink.table_name} is unchanged.")
+        return sink
+
+    def discard_staged_batches(self) -> None:
+        for sink in [*self._sinks_active.values(), *self._sinks_to_clear]:
+            sink.discard_staged_batches()
+
+    def process_endofpipe(self) -> None:
+        # A sink whose last batch fails does not reach its clean_up, so its staged batches are removed here.
+        # When reading the input fails, they are removed as the process ends, by tempfile itself.
+        try:
+            super().process_endofpipe()
+        finally:
+            self.discard_staged_batches()
+
     def _write_state_message(self, state: dict) -> None:
         """Emit the stream's latest state."""
         state_json = json.dumps(state, cls=DecimalEncoder)
